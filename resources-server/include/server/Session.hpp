@@ -1,6 +1,7 @@
 #pragma once
 #ifndef _SESSION_HPP_
 #define _SESSION_HPP_
+#include <atomic>
 #include <boost/asio.hpp>
 #include <buffer/MsgNode.hpp>
 #include <functional>
@@ -25,6 +26,11 @@ class Session : public std::enable_shared_from_this<Session> {
   using RecvPtr = std::unique_ptr<Recv>;
   using SendPtr = std::unique_ptr<Send>;
 
+  struct PendingWrite {
+    SendPtr message;
+    bool close_after_write = false;
+  };
+
 public:
   Session(boost::asio::io_context &_ioc, AsyncServer *my_gate);
   ~Session();
@@ -32,18 +38,15 @@ public:
 public:
   void startSession();
   void closeSession();
-  void sendOfflineMessage();
-  void setUUID(const std::string& uuid) { s_uuid = uuid; }
-  void sendMessage(ServiceType srv_type, const std::string &message, std::shared_ptr<Session> self);
-  [[nodiscard]] bool isSessionTimeout(const std::time_t& now) const;
+  void setUUID(const std::string &uuid) { s_uuid = uuid; }
+  void sendMessage(ServiceType srv_type, const std::string &message,
+                   std::shared_ptr<Session> self);
+  [[nodiscard]] bool isSessionTimeout(const std::time_t &now) const;
   void updateLastHeartBeat();
-  const std::string& get_user_uuid() const { return s_uuid; }
-  const std::string& get_session_id() const { return s_session_id; }
-
-  void markAsDeferredTerminated(std::function<void()>&& callable);
+  const std::string &get_user_uuid() const { return s_uuid; }
+  const std::string &get_session_id() const { return s_session_id; }
 
 protected:
-
   /*handling sending event*/
   void handle_write(std::shared_ptr<Session> session,
                     boost::system::error_code ec);
@@ -56,11 +59,17 @@ protected:
                       boost::system::error_code ec,
                       std::size_t bytes_transferred);
 
-  bool checkDeferredTermination();
-
 private:
-          void terminateAndRemoveFromServer(const std::string& user_uuid);
-          void  terminateAndRemoveFromServer(const std::string& user_uuid, const std::string& expected_session_id);
+  bool markAsDeferredTerminated(std::function<void()> &&callable);
+  void sendOfflineMessage();
+  void enqueueWrite(ServiceType type, std::string message,
+                    const std::shared_ptr<Session> &self,
+                    bool close_after_write);
+  void writeNext();
+
+  void terminateAndRemoveFromServer(const std::string &user_uuid);
+  void terminateAndRemoveFromServer(const std::string &user_uuid,
+                                    const std::string &expected_session_id);
 
   void purgeRemoveConnection(std::shared_ptr<Session> session);
 
@@ -68,11 +77,11 @@ private:
   bool s_closed = false;
 
   enum class SessionState : uint8_t {
-            Unkown,
-            Alive, // online
-            Kicked,
-            LogoutPending, //
-            Terminated
+    Unkown,
+    Alive, // online
+    Kicked,
+    LogoutPending, //
+    Terminated
   };
 
   /*Session State flag*/
@@ -91,9 +100,9 @@ private:
   boost::asio::ip::tcp::socket s_socket;
 
   /*
- * the last time that this session recv data from client
- * we can not consider about boost::asio::steady_timer, because it's unsafe
- */
+   * the last time that this session recv data from client
+   * we can not consider about boost::asio::steady_timer, because it's unsafe
+   */
   std::atomic<std::time_t> m_last_heartbeat;
 
   /*pointing to the server it belongs to*/
@@ -105,8 +114,8 @@ private:
 
   /*sending queue*/
   std::atomic<bool> m_write_in_progress = false;
-  std::unique_ptr<Send> m_current_write_msg;
-  tbb::concurrent_queue<SendPtr> m_concurrent_sent_queue;
+  PendingWrite m_current_write_msg;
+  tbb::concurrent_queue<PendingWrite> m_concurrent_sent_queue;
 };
 
 #endif

@@ -96,8 +96,7 @@ void AsyncServer::heartBeatEvent(const boost::system::error_code &ec) {
 
   std::time_t now = std::time(nullptr);
 
-  /*only record "dead" session's uuid, and we deal with them later*/
-  std::vector<std::string> to_be_terminated;
+  std::vector<std::shared_ptr<Session>> to_be_terminated;
 
   // copy original session to a duplicate one
   UserManager::ContainerType &lists =
@@ -114,19 +113,14 @@ void AsyncServer::heartBeatEvent(const boost::system::error_code &ec) {
       continue;
     }
 
-    // Ask the client to be offlined, and move it to waitingToBeClosed queue
-    client.second->sendOfflineMessage();
+    // Defer the map mutation until after traversal.
+    to_be_terminated.push_back(client.second);
     client.second->removeRedisCache(client.second->get_user_uuid(),
                                     client.second->get_session_id());
-
-    // collect expired client info, and we process them later!
-    to_be_terminated.push_back(client.first);
   }
 
-  /*now, we move them to temination list*/
-  for (const auto &gg : to_be_terminated) {
-    UserManager::get_instance()->moveUserToTerminationZone(gg);
-    UserManager::get_instance()->removeUsrSession(gg);
+  for (const auto &session : to_be_terminated) {
+    UserManager::get_instance()->requestLogout(session);
   }
 
   // re-register timer event

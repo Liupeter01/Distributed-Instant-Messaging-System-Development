@@ -1,9 +1,8 @@
 #include <network/def.hpp>
 #include <server/UserManager.hpp>
+#include <vector>
 
-UserManager::UserManager() 
-          : m_status(true)
-{}
+UserManager::UserManager() : m_status(true) {}
 
 UserManager::~UserManager() { teminate(); }
 
@@ -17,6 +16,16 @@ UserManager::getSession(const std::string &uuid) {
   return std::nullopt;
 }
 
+bool UserManager::requestLogout(const std::shared_ptr<Session> &session) {
+  const auto &uuid = session->get_user_uuid();
+  if (!moveUserToTerminationZone(uuid, session))
+    return false;
+  if (!removeUsrSession(uuid, session->get_session_id()))
+    return false;
+  session->sendOfflineMessage();
+  return true;
+}
+
 bool UserManager::removeUsrSession(const std::string &uuid) {
 
   typename ContainerType::accessor accessor;
@@ -24,15 +33,8 @@ bool UserManager::removeUsrSession(const std::string &uuid) {
     return false;
 
   auto session = accessor->second;
-
-  // Mark as delete this session later
-  // maybe it still has some other commitments to do
-  session->markAsDeferredTerminated([this, uuid, session]() {
-    session->closeSession();
-    eraseWaitingSession(uuid);
-  });
-
-  return true;
+  accessor.release();
+  return removeUsrSession(uuid, session->get_session_id());
 }
 
 bool UserManager::removeUsrSession(const std::string &uuid,
@@ -50,19 +52,22 @@ bool UserManager::removeUsrSession(const std::string &uuid,
     return false;
   }
 
-  // Mark as delete this session later
-  // maybe it still has some other commitments to do
-  session->markAsDeferredTerminated([this, uuid, session]() {
-    session->closeSession();
-    eraseWaitingSession(uuid);
-  });
+  if (session->markAsDeferredTerminated([this, uuid, session_id]() {
+        eraseWaitingSession(uuid, session_id);
+      }))
+    return true;
 
-  return true;
+  // A socket error may have closed this session before registration.
+  if (session->m_state == Session::SessionState::Terminated)
+    m_waitingToBeClosed.erase(accessor);
+  return false;
 }
 
-void UserManager::eraseWaitingSession(const std::string &uuid) {
+void UserManager::eraseWaitingSession(const std::string &uuid,
+                                      const std::string &session_id) {
   typename ContainerType::accessor erase_accessor;
-  if (m_waitingToBeClosed.find(erase_accessor, uuid)) {
+  if (m_waitingToBeClosed.find(erase_accessor, uuid) &&
+      erase_accessor->second->get_session_id() == session_id) {
     m_waitingToBeClosed.erase(erase_accessor);
   }
 }
@@ -73,10 +78,14 @@ void UserManager::createUserSession(const std::string &uuid,
       std::pair<std::string, std::shared_ptr<Session>>(uuid, session));
 }
 
-bool UserManager::moveUserToTerminationZone(const std::string &uuid) {
+bool UserManager::moveUserToTerminationZone(
+    const std::string &uuid, const std::shared_ptr<Session> &expected) {
 
   typename ContainerType::accessor accessor;
   if (!m_uuid2Session.find(accessor, uuid))
+    return false;
+  // The timeout snapshot can predate a reconnect for the same UUID.
+  if (expected && accessor->second != expected)
     return false;
 
   typename ContainerType::accessor close_accessor;
@@ -87,30 +96,15 @@ bool UserManager::moveUserToTerminationZone(const std::string &uuid) {
 }
 
 void UserManager::teminate() {
+  if (!m_status)
+    return;
 
-          if (m_status) {
-                    /* record  session's uuid, and we deal with them later*/
-                    std::vector<std::string> to_be_terminated;
+  std::vector<std::shared_ptr<Session>> to_be_terminated;
+  for (const auto &client : m_uuid2Session)
+    to_be_terminated.push_back(client.second);
 
-                    // copy original session to a duplicate one
-                    UserManager::ContainerType& lists =
-                              UserManager::get_instance()->m_uuid2Session;
+  for (const auto &session : to_be_terminated)
+    requestLogout(session);
 
-                    for (auto& client : lists) {
-                              // Ask the client to be offlined, and move it to waitingToBeClosed queue
-                              client.second->sendOfflineMessage();
-                              //client.second->removeRedisCache(client.second->get_user_uuid(),
-                              //          client.second->get_session_id());
-
-                              // collect expired client info, and we process them later!
-                              to_be_terminated.push_back(client.first);
-                    }
-
-                    for (const auto& gg : to_be_terminated) {
-                              UserManager::get_instance()->moveUserToTerminationZone(gg);
-                              UserManager::get_instance()->removeUsrSession(gg);
-                    }
-
-                    m_status = false;
-          }
+  m_status = false;
 }

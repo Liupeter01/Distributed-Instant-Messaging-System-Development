@@ -103,57 +103,84 @@ void Session::removeRedisCache(const std::string &uuid,
   }
 }
 
-/*
- * IT SHOULD NOT BE DEPLOYED IN TRAVERSAL SCENAIRO
- * UserManager::get_instance()->removeUsrSession(session->get_user_uuid())
- */
 void Session::purgeRemoveConnection(std::shared_ptr<Session> session) {
+  const auto previous = m_state.exchange(SessionState::Terminated);
+  if (previous == SessionState::Terminated)
+    return; // Closing the socket can also complete a pending read.
 
-  // remove redis cache, including uuid and session id, Integrated with
-  // distributed lock
-  removeRedisCache(session->get_user_uuid(), session->get_session_id());
+  closeSession();
+  if (previous == SessionState::LogoutPending) {
+    auto cleanup = std::move(m_finalSendCompleteHandler);
+    cleanup();
+  }
 
-  /*this is the real socket.close method, because the client teminate the
-   * connection*/
-  UserManager::get_instance()->removeUsrSession(session->get_user_uuid());
-
-  decrementConnection();
+  try {
+    removeRedisCache(session->get_user_uuid(), session->get_session_id());
+    decrementConnection();
+  } catch (const std::exception &e) {
+    spdlog::error("Session {} cleanup failed: {}", s_session_id, e.what());
+  }
 }
 
 void Session::sendMessage(ServiceType srv_type, const std::string &message,
                           std::shared_ptr<Session> self) {
-  try {
-    /*inside SendNode ctor, temporary must be modifiable*/
-    std::string temporary = message;
+  enqueueWrite(srv_type, message, self, false);
+}
 
-    m_concurrent_sent_queue.push(
-        std::make_unique<Send>(static_cast<uint16_t>(srv_type), temporary,
-                               ByteOrderConverterReverse{}));
+void Session::enqueueWrite(ServiceType type, std::string message,
+                           const std::shared_ptr<Session> &self,
+                           bool close_after_write) {
+  const auto allowed =
+      close_after_write ? SessionState::LogoutPending : SessionState::Alive;
+  if (m_state.load() != allowed)
+    return;
+
+  try {
+    m_concurrent_sent_queue.push(PendingWrite{
+        std::make_unique<Send>(static_cast<uint16_t>(type), message,
+                               ByteOrderConverterReverse{}),
+        close_after_write});
 
     bool expected = false;
     if (m_write_in_progress.compare_exchange_strong(expected, true)) {
-      if (m_concurrent_sent_queue.try_pop(m_current_write_msg)) {
-
-        if (checkDeferredTermination()) {
-          m_write_in_progress = false;
-          return;
-        }
-
-        boost::asio::async_write(
-            s_socket,
-            boost::asio::buffer(m_current_write_msg->get_header_base(),
-                                m_current_write_msg->get_full_length()),
-            [self](const boost::system::error_code &ec,
-                   std::size_t /*bytes_transferred*/) {
-              self->handle_write(self, ec);
-            });
-      } else {
-        m_write_in_progress = false;
-      }
+      boost::asio::post(s_socket.get_executor(), [self] { self->writeNext(); });
     }
   } catch (const std::exception &e) {
     spdlog::error("[{}] Session::sendMessage {}",
                   ServerConfig::get_instance()->GrpcServerName, e.what());
+    boost::asio::post(s_socket.get_executor(),
+                      [self] { self->purgeRemoveConnection(self); });
+  }
+}
+
+void Session::writeNext() {
+  while (!m_concurrent_sent_queue.try_pop(m_current_write_msg)) {
+    // A producer may have queued the final frame just before we went idle.
+    m_write_in_progress = false;
+    bool expected = false;
+    if (m_concurrent_sent_queue.empty() ||
+        !m_write_in_progress.compare_exchange_strong(expected, true))
+      return;
+  }
+
+  if (m_state == SessionState::Terminated) {
+    m_write_in_progress = false;
+    return;
+  }
+
+  auto self = shared_from_this();
+  auto &msg = m_current_write_msg.message;
+  try {
+    boost::asio::async_write(
+        s_socket,
+        boost::asio::buffer(msg->get_header_base(), msg->get_full_length()),
+        [self](boost::system::error_code ec, std::size_t) {
+          self->handle_write(self, ec);
+        });
+  } catch (const std::exception &e) {
+    spdlog::error("Session::writeNext {}", e.what());
+    purgeRemoveConnection(self);
+    m_write_in_progress = false;
   }
 }
 
@@ -166,42 +193,21 @@ void Session::updateLastHeartBeat() { m_last_heartbeat = std::time(nullptr); }
 
 void Session::handle_write(std::shared_ptr<Session> session,
                            boost::system::error_code ec) {
-  try {
-    /*error occured*/
-    if (ec) {
-      spdlog::warn("[{}] Client Session {} UUID {} Exit Anomaly! "
-                   "Error message {}",
-                   ServerConfig::get_instance()->GrpcServerName,
-                   session->s_session_id, session->s_uuid, ec.message());
-
-      purgeRemoveConnection(session);
-
-      return;
-    }
-
-    /*till there is no element inside queue*/
-    if (m_concurrent_sent_queue.try_pop(m_current_write_msg)) {
-
-      if (checkDeferredTermination()) {
-        m_write_in_progress = false;
-        return;
-      }
-
-      boost::asio::async_write(
-          s_socket,
-          boost::asio::buffer(m_current_write_msg->get_header_base(),
-                              m_current_write_msg->get_full_length()),
-          [session](const boost::system::error_code &ec,
-                    std::size_t /*bytes_transferred*/) {
-            session->handle_write(session, ec);
-          });
-    } else {
-      m_write_in_progress = false;
-    }
-  } catch (const std::exception &e) {
-    spdlog::error("[{}] Session::handle_write {}",
-                  ServerConfig::get_instance()->GrpcServerName, e.what());
+  if (ec) {
+    spdlog::warn("[{}] Client Session {} UUID {} Exit Anomaly! "
+                 "Error message {}",
+                 ServerConfig::get_instance()->GrpcServerName,
+                 session->s_session_id, session->s_uuid, ec.message());
   }
+
+  // Inspect the completed frame before try_pop replaces it.
+  if (ec || m_current_write_msg.close_after_write) {
+    purgeRemoveConnection(session);
+    m_write_in_progress = false;
+    return;
+  }
+
+  writeNext();
 }
 
 void Session::handle_header(std::shared_ptr<Session> session,
@@ -359,43 +365,18 @@ void Session::handle_msgbody(std::shared_ptr<Session> session,
   }
 }
 
-bool Session::checkDeferredTermination() {
-
-  auto state = m_state.load();
-  if (state == SessionState::LogoutPending || state == SessionState::Kicked) {
-    spdlog::info("[{}] Session {} is terminating, skipping async_write.",
-                 ServerConfig::get_instance()->GrpcServerName, s_session_id);
-
-    if (m_finalSendCompleteHandler) {
-      m_state.store(SessionState::Terminated);
-      m_finalSendCompleteHandler(); // execute defer handler
-      m_finalSendCompleteHandler = nullptr;
-    }
-    return true;
-  }
-  return false;
-}
-
 const std::string &Session::get_user_uuid() const { return s_uuid; }
 
 const std::string &Session::get_session_id() const { return s_session_id; }
 
-void Session::markAsDeferredTerminated(std::function<void()> &&callable) {
+bool Session::markAsDeferredTerminated(std::function<void()> &&callable) {
+  // UserManager serializes registration with its waiting-map accessor.
+  if (m_state.load() != SessionState::Alive)
+    return false;
 
-  m_state = SessionState::LogoutPending;
   m_finalSendCompleteHandler = std::move(callable);
-
-  // SessionState expected = SessionState::Alive;
-  // if (m_state.compare_exchange_strong(expected, SessionState::LogoutPending))
-  // {
-  //           m_finalSendCompleteHandler = std::move(callable);
-  // }
-  // else {
-  //           spdlog::warn("[{}] Session::markAsDeferredTerminated() called in
-  //           wrong state: {}",
-  //                     ServerConfig::get_instance()->GrpcServerName,
-  //                     static_cast<int>(expected));
-  // }
+  auto expected = SessionState::Alive;
+  return m_state.compare_exchange_strong(expected, SessionState::LogoutPending);
 }
 
 void Session::sendOfflineMessage() {
@@ -404,14 +385,8 @@ void Session::sendOfflineMessage() {
   logout["error"] = static_cast<std::size_t>(ServiceStatus::SERVICE_SUCCESS);
   logout["uuid"] = get_user_uuid();
 
-  sendMessage(ServiceType::SERVICE_LOGOUTRESPONSE,
-              boost::json::serialize(logout), shared_from_this());
-
-  /*Now we have to remove this, because it might causing other issue
-   * it has to be deployed seperatly, and ALSO IT SHOULD NOT BE DEPLOYED
-   *  IN TRAVERSAL SCENAIRO
-   * UserManager::get_instance()->moveUserToTerminationZone(get_user_uuid());
-   */
+  enqueueWrite(ServiceType::SERVICE_LOGOUTRESPONSE,
+               boost::json::serialize(logout), shared_from_this(), true);
 }
 
 void Session::decrementConnection() {

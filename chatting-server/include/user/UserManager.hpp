@@ -25,6 +25,7 @@ class UserManager : public Singleton<UserManager> {
 public:
   ~UserManager();
   std::optional<std::shared_ptr<Session>> getSession(const std::string &uuid);
+  bool requestLogout(const std::shared_ptr<Session> &session);
   bool removeUsrSession(const std::string &uuid);
   bool removeUsrSession(const std::string &uuid, const std::string &session_id);
   void createUserSession(const std::string &uuid,
@@ -36,7 +37,8 @@ public:
 
 protected:
   void teminate();
-  void eraseWaitingSession(const std::string &uuid);
+  void eraseWaitingSession(const std::string &uuid,
+                           const std::string &session_id);
 
 private:
   bool m_status;

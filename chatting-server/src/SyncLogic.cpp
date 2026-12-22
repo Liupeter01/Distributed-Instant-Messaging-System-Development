@@ -113,13 +113,9 @@ SyncLogic::checkCurrentUser(RedisRAII &raii, const std::string &uuid) {
 }
 
 void SyncLogic::kick_session(std::shared_ptr<Session> session) {
-  session->sendOfflineMessage();
   session->removeRedisCache(session->get_user_uuid(),
                             session->get_session_id());
-
-  UserManager::get_instance()->moveUserToTerminationZone(
-      session->get_user_uuid());
-  UserManager::get_instance()->removeUsrSession(session->get_user_uuid());
+  UserManager::get_instance()->requestLogout(session);
 }
 
 bool SyncLogic::check_and_kick_existing_session(
@@ -191,12 +187,7 @@ void SyncLogic::updateRedisCache([[maybe_unused]] RedisRAII &raii,
        * from server*/
       if (auto kick_session = UserManager::get_instance()->getSession(uuid);
           kick_session) {
-        auto &old_session = *kick_session;
-        old_session->sendOfflineMessage();
-        UserManager::get_instance()->moveUserToTerminationZone(
-            old_session->get_user_uuid());
-        UserManager::get_instance()->removeUsrSession(
-            old_session->get_user_uuid(), old_session->get_session_id());
+        UserManager::get_instance()->requestLogout(*kick_session);
       }
     }
     /*This user  Already Logined On Other Server*/

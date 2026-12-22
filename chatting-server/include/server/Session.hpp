@@ -28,6 +28,11 @@ class Session : public std::enable_shared_from_this<Session> {
   using RecvPtr = std::unique_ptr<Recv>;
   using SendPtr = std::unique_ptr<Send>;
 
+  struct PendingWrite {
+    SendPtr message;
+    bool close_after_write = false;
+  };
+
   using RedisRAII = connection::ConnectionRAII<redis::RedisConnectionPool,
                                                redis::RedisContext>;
 
@@ -38,7 +43,6 @@ public:
 public:
   void startSession();
   void closeSession();
-  void sendOfflineMessage();
   void setUUID(const std::string &uuid) { s_uuid = uuid; }
   void sendMessage(ServiceType srv_type, const std::string &message,
                    std::shared_ptr<Session> self);
@@ -46,8 +50,6 @@ public:
   void updateLastHeartBeat();
   const std::string &get_user_uuid() const;
   const std::string &get_session_id() const;
-
-  void markAsDeferredTerminated(std::function<void()> &&callable);
 
 protected:
   /*handling sending event*/
@@ -62,9 +64,14 @@ protected:
                       boost::system::error_code ec,
                       std::size_t bytes_transferred);
 
-  bool checkDeferredTermination();
-
 private:
+  bool markAsDeferredTerminated(std::function<void()> &&callable);
+  void sendOfflineMessage();
+  void enqueueWrite(ServiceType type, std::string message,
+                    const std::shared_ptr<Session> &self,
+                    bool close_after_write);
+  void writeNext();
+
   /*
    *  sub user connection counter for current server
    * 1. HGET not exist: Current Chatting server didn't setting up connection
@@ -131,8 +138,8 @@ private:
 
   /*sending queue*/
   std::atomic<bool> m_write_in_progress = false;
-  std::unique_ptr<Send> m_current_write_msg;
-  tbb::concurrent_queue<SendPtr> m_concurrent_sent_queue;
+  PendingWrite m_current_write_msg;
+  tbb::concurrent_queue<PendingWrite> m_concurrent_sent_queue;
 
   /* the length of the header
    * the max length of receiving buffer

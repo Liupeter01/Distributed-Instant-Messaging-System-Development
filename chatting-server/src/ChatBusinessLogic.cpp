@@ -310,14 +310,10 @@ void SyncLogic::handlingLogout(ServiceType srv_type,
     return;
   }
 
-  session->sendOfflineMessage();
-  UserManager::get_instance()->moveUserToTerminationZone(uuid);
-  UserManager::get_instance()->removeUsrSession(uuid,
-                                                session->get_session_id());
-
-  spdlog::info("[{}] UUID {} Was Removed From Redis Cache And Kick Out Of "
-               "Server Successfully",
-               ServerConfig::get_instance()->GrpcServerName, uuid);
+  if (UserManager::get_instance()->requestLogout(session)) {
+    spdlog::info("[{}] UUID {} logout queued",
+                 ServerConfig::get_instance()->GrpcServerName, uuid);
+  }
 }
 
 void SyncLogic::handlingUserSearch(ServiceType srv_type,

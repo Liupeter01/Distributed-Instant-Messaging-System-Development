@@ -25,6 +25,7 @@ class UserManager : public Singleton<UserManager> {
 public:
   ~UserManager();
   std::optional<std::shared_ptr<Session>> getSession(const std::string &uuid);
+  bool requestLogout(const std::shared_ptr<Session> &session);
   bool removeUsrSession(const std::string &uuid);
   bool removeUsrSession(const std::string &uuid, const std::string &session_id);
   void createUserSession(const std::string &uuid,
@@ -32,14 +33,16 @@ public:
 
   /*we do not need to teminate the user at once, we just put them to another
    * structure*/
-  bool moveUserToTerminationZone(const std::string &uuid);
+  bool moveUserToTerminationZone(const std::string &uuid,
+                                 const std::shared_ptr<Session> &expected = {});
 
 protected:
   void teminate();
-  void eraseWaitingSession(const std::string &uuid);
+  void eraseWaitingSession(const std::string &uuid,
+                           const std::string &session_id);
 
 private:
-          bool m_status;
+  bool m_status;
   ContainerType m_uuid2Session;
   ContainerType m_waitingToBeClosed;
 };

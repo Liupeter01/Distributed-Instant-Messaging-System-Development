@@ -24,9 +24,7 @@ grpc::GrpcDistributedChattingImpl::~GrpcDistributedChattingImpl() {}
   response->set_error(static_cast<int32_t>(ServiceStatus::SERVICE_SUCCESS));
 
   if (auto opt = UserManager::get_instance()->getSession(uuid_str); opt) {
-    auto &session = *opt;
-    session->sendOfflineMessage();
-    session->terminateAndRemoveFromServer(uuid_str, session->get_session_id());
+    UserManager::get_instance()->requestLogout(*opt);
   }
 
   return grpc::Status::OK;

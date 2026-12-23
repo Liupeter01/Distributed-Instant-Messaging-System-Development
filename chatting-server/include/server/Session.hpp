@@ -1,13 +1,15 @@
 #pragma once
 #ifndef _SESSION_HPP_
 #define _SESSION_HPP_
+#include <atomic>
 #include <boost/asio.hpp>
 #include <buffer/MsgNode.hpp>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <network/def.hpp>
 #include <redis/RedisManager.hpp>
 #include <service/ConnectionPool.hpp>
-#include <tbb/concurrent_queue.h>
 
 namespace grpc {
 class GrpcDistributedChattingImpl;
@@ -67,9 +69,9 @@ protected:
 private:
   bool markAsDeferredTerminated(std::function<void()> &&callable);
   void sendOfflineMessage();
-  void enqueueWrite(ServiceType type, std::string message,
-                    const std::shared_ptr<Session> &self,
-                    bool close_after_write);
+  void postWrite(ServiceType type, std::string message,
+                 const std::shared_ptr<Session> &self, bool close_after_write);
+  void enqueueWrite(PendingWrite write);
   void writeNext();
 
   /*
@@ -122,6 +124,7 @@ private:
 
   /*user's socket*/
   boost::asio::ip::tcp::socket s_socket;
+  const boost::asio::io_context::executor_type m_executor;
 
   /*
    * the last time that this session recv data from client
@@ -136,10 +139,9 @@ private:
    * will be set to true*/
   RecvPtr m_recv_buffer;
 
-  /*sending queue*/
-  std::atomic<bool> m_write_in_progress = false;
-  PendingWrite m_current_write_msg;
-  tbb::concurrent_queue<PendingWrite> m_concurrent_sent_queue;
+  // Only the socket's single I/O thread accesses this queue.
+  // The front owns the active write until its completion handler runs.
+  std::deque<PendingWrite> m_send_queue;
 
   /* the length of the header
    * the max length of receiving buffer

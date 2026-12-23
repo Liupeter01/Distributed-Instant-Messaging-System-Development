@@ -8,6 +8,7 @@
 #include <spdlog/spdlog.h>
 #include <tools/tools.hpp>
 #include <user/UserManager.hpp>
+#include <utility>
 
 /*store the current session id that this user belongs to*/
 std::string Session::session_prefix = "session_";
@@ -19,10 +20,9 @@ std::string Session::server_prefix = "uuid_";
 std::string Session::redis_server_login = "redis_server";
 
 Session::Session(boost::asio::io_context &_ioc, AsyncServer *my_gate)
-    : s_closed(false), s_socket(_ioc), s_gate(my_gate),
-      m_write_in_progress(false), m_state(SessionState::Alive),
-      m_recv_buffer(std::make_unique<Recv>(
-          ByteOrderConverter{})) /*init header buffer init*/
+    : s_closed(false), s_socket(_ioc), m_executor(_ioc.get_executor()),
+      s_gate(my_gate), m_recv_buffer(std::make_unique<Recv>(
+                           ByteOrderConverter{})) /*init header buffer init*/
 {
   /*generate the session id*/
   this->s_session_id = tools::userTokenGenerator();
@@ -124,52 +124,55 @@ void Session::purgeRemoveConnection(std::shared_ptr<Session> session) {
 
 void Session::sendMessage(ServiceType srv_type, const std::string &message,
                           std::shared_ptr<Session> self) {
-  enqueueWrite(srv_type, message, self, false);
+  postWrite(srv_type, message, self, false);
 }
 
-void Session::enqueueWrite(ServiceType type, std::string message,
-                           const std::shared_ptr<Session> &self,
-                           bool close_after_write) {
+void Session::postWrite(ServiceType type, std::string message,
+                        const std::shared_ptr<Session> &self,
+                        bool close_after_write) {
   const auto allowed =
       close_after_write ? SessionState::LogoutPending : SessionState::Alive;
   if (m_state.load() != allowed)
     return;
 
   try {
-    m_concurrent_sent_queue.push(PendingWrite{
-        std::make_unique<Send>(static_cast<uint16_t>(type), message,
-                               ByteOrderConverterReverse{}),
-        close_after_write});
+    PendingWrite write{std::make_unique<Send>(static_cast<uint16_t>(type),
+                                              message,
+                                              ByteOrderConverterReverse{}),
+                       close_after_write};
 
-    bool expected = false;
-    if (m_write_in_progress.compare_exchange_strong(expected, true)) {
-      boost::asio::post(s_socket.get_executor(), [self] { self->writeNext(); });
-    }
+    boost::asio::post(m_executor, [self, write = std::move(write)]() mutable {
+      self->enqueueWrite(std::move(write));
+    });
   } catch (const std::exception &e) {
     spdlog::error("[{}] Session::sendMessage {}",
                   ServerConfig::get_instance()->GrpcServerName, e.what());
-    boost::asio::post(s_socket.get_executor(),
+    boost::asio::post(m_executor,
                       [self] { self->purgeRemoveConnection(self); });
   }
 }
 
-void Session::writeNext() {
-  while (!m_concurrent_sent_queue.try_pop(m_current_write_msg)) {
-    // A producer may have queued the final frame just before we went idle.
-    m_write_in_progress = false;
-    bool expected = false;
-    if (m_concurrent_sent_queue.empty() ||
-        !m_write_in_progress.compare_exchange_strong(expected, true))
-      return;
-  }
+void Session::enqueueWrite(PendingWrite write) {
+  // A send accepted before logout may reach the executor after the final frame.
+  if (m_state == SessionState::Terminated ||
+      (!m_send_queue.empty() && m_send_queue.back().close_after_write))
+    return;
 
-  if (m_state == SessionState::Terminated) {
-    m_write_in_progress = false;
+  try {
+    m_send_queue.push_back(std::move(write));
+  } catch (const std::exception &e) {
+    spdlog::error("Session::enqueueWrite {}", e.what());
+    purgeRemoveConnection(shared_from_this());
     return;
   }
 
+  if (m_send_queue.size() == 1)
+    writeNext();
+}
+
+void Session::writeNext() {
   auto self = shared_from_this();
-  auto &msg = m_current_write_msg.message;
+  const auto &msg = m_send_queue.front().message;
   try {
     boost::asio::async_write(
         s_socket,
@@ -179,8 +182,8 @@ void Session::writeNext() {
         });
   } catch (const std::exception &e) {
     spdlog::error("Session::writeNext {}", e.what());
+    m_send_queue.clear();
     purgeRemoveConnection(self);
-    m_write_in_progress = false;
   }
 }
 
@@ -200,14 +203,17 @@ void Session::handle_write(std::shared_ptr<Session> session,
                  session->s_session_id, session->s_uuid, ec.message());
   }
 
-  // Inspect the completed frame before try_pop replaces it.
-  if (ec || m_current_write_msg.close_after_write) {
+  const bool close_after_write = m_send_queue.front().close_after_write;
+  m_send_queue.pop_front();
+
+  if (ec || close_after_write || m_state == SessionState::Terminated) {
+    m_send_queue.clear();
     purgeRemoveConnection(session);
-    m_write_in_progress = false;
     return;
   }
 
-  writeNext();
+  if (!m_send_queue.empty())
+    writeNext();
 }
 
 void Session::handle_header(std::shared_ptr<Session> session,
@@ -385,8 +391,8 @@ void Session::sendOfflineMessage() {
   logout["error"] = static_cast<std::size_t>(ServiceStatus::SERVICE_SUCCESS);
   logout["uuid"] = get_user_uuid();
 
-  enqueueWrite(ServiceType::SERVICE_LOGOUTRESPONSE,
-               boost::json::serialize(logout), shared_from_this(), true);
+  postWrite(ServiceType::SERVICE_LOGOUTRESPONSE, boost::json::serialize(logout),
+            shared_from_this(), true);
 }
 
 void Session::decrementConnection() {

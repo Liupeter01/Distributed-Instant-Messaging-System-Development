@@ -2,15 +2,14 @@
 
 ## 0x00 Description
 
-Distributed-Instant-Messaging-System-Development is a real-time chat application built using C++17, Boost ~~FFmpeg, OpenGL~~  and gRPC, featuring a distributed TCP server architecture. ~~file transfer and Real time video streaming functionalities are still testing.~~
+Distributed-Instant-Messaging-System-Development is a real-time chat application built using C++17, Boost ~~FFmpeg, OpenGL~~  and gRPC, featuring a distributed TCP server architecture.
 
 ### **Frontend Development:**
 
 - Developed a chat dialog using **Qt**, using `QListWidget` for an efficient chat record list and combining `QGridLayout` and `QPainter` for customized chat bubble styling to enhance the user experience.
 - Encapsulated **Qt Network** modules to support HTTP and C/S service communication.
 - Implemented core features such as adding friends, friend communication, chat record and chat record status display.
-- ~~Integrated file transfer functionality to allow users to upload and download files.~~
-- ~~Implemented an intuitive file management interface with drag-and-drop support.~~
+- The file icon opens a separate [upload test dialog](#file-upload-demo).
 
 
 
@@ -22,7 +21,7 @@ Distributed-Instant-Messaging-System-Development is a real-time chat application
   - `**chatting-server**` **(Distributed Chatting Service):** Utilized ASIO to implement efficient TCP long connection communication.
   - `**balance-server**` **(Load Balancing Service):** Allocates chat services dynamically to achieve load balancing.
   - `**captcha-server**` **(Captcha Service):** Generates and validates captchas for enhanced security.
-  - `**resources-server**` **(Distributed Resources Service):** Manages file storage, supporting file uploads and downloads.
+  - `**resources-server**` **(Distributed Resources Service):** Receives file chunks from the upload test dialog.
 
 - Enabled inter-service communication using the **gRPC protocol**, ensuring high availability and support for reconnections.
 
@@ -30,31 +29,44 @@ Distributed-Instant-Messaging-System-Development is a real-time chat application
 
 **High-Performance Optimization:**
 
-- Implemented multithreading with `io_context` pools in the `chatting-server` to boost concurrent performance.
+- Both [chatting-server](chatting-server/README.md) and [resources-server](resources-server/README.md) distribute TCP sessions across a pool of Boost.Asio `io_context` instances. Each context runs on one worker thread.
 - Developed a **MySQL connection pool** to manage user data, friend relationships, and chat records.
 - Designed a **Redis connection pool** for caching optimization.
 - Built a **gRPC connection pool** to enhance distributed service access efficiency.
 
 
 
-### File Transfer Features
+### File upload demo
 
-- File transfers are managed using the `resources-server`.
-- Implemented chunked file uploads to handle large files efficiently.
-- Supported resumable uploads and downloads using unique identifiers shared by `chatting service`
-- ~~Enhanced file security with authentication checks and encryption.~~
+The Qt client includes a [test dialog](chatting-client/filetransferdialog.ui) for uploading a file directly to [resources-server](resources-server/README.md). The file stays on the server. Uploading it does not create a chat message or send an attachment to the current contact.
 
-
+1. Click the file icon on the [chat page](chatting-client/chattingstackpage.cpp).
+2. Enter the resource server address and port in the dialog and click **connect**.
+3. Click **Open File**, select a file, then click **upload**. The progress bar tracks the bytes acknowledged by the server.
 
 **Technical Highlights:**
 
 - Gateway service provides **stateless HTTP interfaces** and integrates load balancing functionality.
 - Chat service supports **asynchronous message forwarding** with reliable TCP long connections.
-- Resources service supports **Flow Control** ~~and `RTMP` real time streaming protocol~~
+- The upload demo sends one chunk at a time and waits for the server to acknowledge it before sending the next.
 - Achieved support for **8k~10k+ concurrent connections** on a single server.
-- Support deferred connection cleanup process, ensuring all data are transmitted before closing the connection 
+- Each TCP session runs at most one asynchronous write at a time and supports [deferred logout](#session-writes-and-deferred-logout).
 
+### Session writes and deferred logout
 
+The [chat](chatting-server/src/Session.cpp) and [resource](resources-server/src/Session.cpp) servers use the same write sequence.
+
+1. **Post the frame.** `sendMessage()` calls `postWrite()` to build a `PendingWrite` on the caller's thread. `boost::asio::post` schedules the enqueue operation on the socket's executor. The handler captures `self` to keep the session alive and uses `mutable` so it can move the captured frame into `enqueueWrite()`.
+2. **Start one write.** `enqueueWrite()` appends to a per-session `std::deque<PendingWrite>`. It calls `writeNext()` only when the queue goes from empty to nonempty. The front entry keeps the buffer alive until `async_write` completes.
+3. **Advance on completion.** On success, `handle_write()` pops the completed frame and starts the next queued write, if any. Frames go out in deque order. Concurrent callers can reach the executor in either order.
+
+**Deferred logout.** `UserManager::requestLogout()` moves the session out of the active map, registers cleanup, marks it `LogoutPending` and posts a final `SERVICE_LOGOUTRESPONSE` with `close_after_write` set. The session rejects new ordinary sends. A previously posted frame can still enter the deque ahead of the final frame, but nothing can be appended behind it.
+
+The server closes the socket when the final write completes locally. This does not confirm that the client processed the response. An I/O error can end the session earlier and discard pending frames. See the [chat](chatting-server/README.md#0x01-session-writes-and-logout) and [resource](resources-server/README.md#session-writes-and-logout) logout paths for differences in how the servers initiate cleanup.
+
+**Threading.** Only one worker runs each `io_context`, so the deque needs neither `tbb::concurrent_queue` nor a separate write-in-progress flag. Session state remains atomic because other threads can request logout. If multiple workers run the same context, use a single strand per session for queue operations and completion handlers.
+
+**Queue limits.** `send_queue_size` applies to incoming work. Neither server currently caps the per-session send deque.
 
 ## 0x01 All Servers in this project
 
@@ -68,13 +80,13 @@ Manages load balancing and server resource allocation.
 
 ### Resources-server
 
-Responsible for storing user-uploaded files and ensuring secure file access.
+Stores files received from the [upload demo](#file-upload-demo) and reports progress to the client.
 
 ### Chatting-server
 
 1. User Login`(SERVICE_LOGINSERVER)`
 
-2. User Logout`SERVICE_LOGOUTSERVER`
+2. [User logout](chatting-server/README.md#0x01-session-writes-and-logout) (`SERVICE_LOGOUTSERVER`)
 
 3. User Search For Peers`(SERVICE_SEARCHUSERNAME)`
 
@@ -280,9 +292,9 @@ cmake --build build --parallel [x] --target all
 .\build\debug\balance-server\LoadBalanceServer
 ```
 
-#### Step3 - Execute Resources-Server and Chatting-Server
+#### Step3 - Start the chat server and the optional upload demo
 
-**[IMPORTANT]: If Chatting-server not started , then it will resulting in `NO_AVAILABLE_CHATTING_SERVER` ERROR**
+Start `ChattingServer` for chat. Start `ResourcesServer` in a separate terminal to try the [upload demo](#file-upload-demo).
 
 ```bash
 .\build\debug\chatting-server\ChattingServer
@@ -455,11 +467,9 @@ endif()
 
 
 
-#### File Transfer(Preview-only **NOT** integrated yet)
+#### File upload test dialog
 
-**Because of efficiency issue, Currently, there is no log system on resources-server**
-
-![](./assets/file_transfer_demo.gif)
+![Selecting a file and tracking upload progress in the test dialog](./assets/file_transfer_demo.gif)
 
 
 

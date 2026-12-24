@@ -4,13 +4,21 @@
 
 1. User Login`(SERVICE_LOGINSERVER)`
 
-2. ~~User Logout`SERVICE_LOGOUTSERVER`~~
+2. [User logout](#0x01-session-writes-and-logout) (`SERVICE_LOGOUTSERVER`)
 
 3. User Search For Peers`(SERVICE_SEARCHUSERNAME)`
 
 4. User Who Initiated Friend Request `(SERVICE_FRIENDREQUESTSENDER)`
 
 5. User Who Received Friend Request`(SERVICE_FRIENDREQUESTCONFIRM)`
+
+## 0x01 Session writes and logout
+
+[Session](src/Session.cpp) uses a 4-byte [frame header](include/buffer/MsgNode.hpp) with a 16-bit message ID and a 16-bit total frame length, including the header. Chat messages and logout responses use the same per-session `std::deque<PendingWrite>`. See [Session writes and deferred logout](../README.md#session-writes-and-deferred-logout) for the Boost.Asio threading model.
+
+When the logout RPC succeeds, [`SyncLogic::handlingLogout()`](src/ChatBusinessLogic.cpp) calls [`UserManager::requestLogout()`](src/UserManager.cpp). The session moves to `m_waitingToBeClosed` before the server posts the final response. Cleanup removes the waiting entry only if its session ID still matches.
+
+The `close_after_write` flag controls when to close the socket. A failed logout can use the same `SERVICE_LOGOUTRESPONSE` message ID for an ordinary error reply without triggering deferred close.
 
 ## 0x02 Requirements
 
@@ -216,6 +224,8 @@
    ```
 
 ### Servers' Configurations
+
+`send_queue_size` sets the threshold checked by [`SyncLogic::commit()`](src/SyncLogic.cpp) for incoming work. A slow client can still accumulate outgoing frames in its session queue.
 
 ```ini
 [BalanceService]
